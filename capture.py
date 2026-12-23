@@ -17,13 +17,13 @@ def run(ctl, outdir) -> int:
             failures += 1
 
     shot("01_rules.png")
-    ctl.inject_line("")  # Enter: start Life from its soup
+    ctl.inject_line("")  # Enter: Surprise me, a random rule
     ctl.sleep(2.0)
     shot("02_running.png")
     ctl.timed_key("BackSpace", after=1.0)  # back to the rule list
-    for _ in range(12):
+    for _ in range(13):
         ctl.timed_key("Down", after=0.5)
-    ctl.inject_line("")  # Enter on Custom: the B/S editor
+    ctl.inject_line("")  # Enter on Your rule: the B/S editor
     ctl.sleep(1.0)
     shot("03_rule_editor.png")
     return failures
