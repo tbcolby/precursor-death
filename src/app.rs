@@ -308,7 +308,7 @@ impl App {
         };
         let go = if self.paused { "space run · ⏎ one step" } else { "space pause · ← slower → faster" };
         let mut y = self.panel_top() + 2 + self.screen.line_height(GlyphStyle::Regular);
-        for line in [news.as_str(), go, "r start over · e draw · x random rule · ⌫ rules"] {
+        for line in [news.as_str(), go, "r start over · e draw · x random rule · Backspace rules"] {
             y += self.screen.text(y, GlyphStyle::Small, line);
         }
     }
@@ -335,7 +335,7 @@ impl App {
         ty += self.screen.text(ty, GlyphStyle::Regular, &format!("edit ({x},{y}) · {} alive", self.auto.population()));
         let here = format!("{} · {n} neighbour{} · {fate}", if alive { "alive" } else { "empty" }, if n == 1 { "" } else { "s" });
         let rule = format!("{} · {}", self.name, self.auto.rule().notation());
-        for line in [here.as_str(), &rule, "arrows move · ⏎ cell · c clear · F1 run · ⌫ done"] {
+        for line in [here.as_str(), &rule, "arrows move · ⏎ cell · c clear · F1 run · Backspace done"] {
             ty += self.screen.text(ty, GlyphStyle::Small, line);
         }
     }
@@ -374,7 +374,7 @@ impl App {
 
     fn draw_rule_editor(&self) {
         self.screen.header(&format!("Your rule: {}", self.custom.notation()));
-        let bottom = self.screen.footer("arrows move · ⏎ switch · F1 run · x random · ⌫ back");
+        let bottom = self.screen.footer("arrows move · ⏎ switch · F1 run · x random · Backspace back");
         let w = self.screen.size().x - 2 * MARGIN;
         let cell = w / 9;
         let row_h = self.screen.line_height(GlyphStyle::Regular) + 10;
@@ -408,7 +408,7 @@ impl App {
         match self.view {
             View::RuleSelect => {
                 let top = self.screen.header("Game of Death");
-                let bottom = self.screen.footer("↑↓ pick · ⏎ start · e draw · x random · ⌫ quit");
+                let bottom = self.screen.footer("↑↓ pick · ⏎ start · e draw · x random · Backspace quit");
                 let notes = bottom - 5 * self.screen.line_height(GlyphStyle::Small);
                 let mut items = vec![String::from("Surprise me")];
                 items.extend(PRESETS.iter().map(|p| format!("{} · {}", p.name, p.notation)));
