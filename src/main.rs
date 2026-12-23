@@ -73,6 +73,8 @@ fn main() -> ! {
                 foreground = matches!(kit::focus_state(code), gam::FocusState::Foreground);
                 if foreground {
                     app.on_foreground();
+                } else {
+                    app.on_background();
                 }
             }),
             Some(AppOp::Tick) => {

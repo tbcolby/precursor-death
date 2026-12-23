@@ -259,8 +259,8 @@ fn failing_entropy_leaves_an_empty_grid_and_seeding_is_reproducible() {
 #[test]
 fn row_runs_and_set_rule() {
     let mut a = from(10, 3, life(), &[(1, 1), (2, 1), (3, 1), (7, 1)]);
-    assert_eq!(a.row_runs(1), vec![(1, 3), (7, 1)]);
-    assert!(a.row_runs(0).is_empty());
+    assert_eq!(a.row_runs(1).collect::<Vec<_>>(), vec![(1, 3), (7, 1)]);
+    assert!(a.row_runs(0).next().is_none());
     a.set_rule(Rule::parse("B2/S").unwrap());
     assert_eq!(a.rule().notation(), "B2/S");
 }
@@ -290,17 +290,18 @@ fn flashing_rules_advance_two_generations_and_report_the_net_change() {
     let mut a = from(12, 12, rule, &[(3, 3), (4, 3), (5, 3)]);
     for _ in 0..6 {
         let before = a.snapshot();
-        a.advance();
+        a.advance(1, |_, _| ());
         assert!(a.population() < 12 * 12 / 2, "never shows the full half of the cycle");
         let mut patched = before;
         for (x, y, alive) in a.changed().collect::<Vec<_>>() {
-            patched[y * 12 + x] = alive as u8;
+            assert_eq!(patched[y] >> x & 1 == 1, !alive);
+            patched[y] ^= 1 << x;
         }
         assert_eq!(patched, a.snapshot());
     }
     assert_eq!(a.generation(), 12);
     let mut b = from(12, 12, life(), &[(3, 3), (4, 3), (5, 3)]);
-    b.advance();
+    b.advance(1, |_, _| ());
     assert_eq!(b.generation(), 1, "other rules go one at a time");
 }
 
@@ -360,4 +361,69 @@ fn surprise_mostly_finds_rules_that_live() {
     }
     assert!(lively >= 16, "only {lively} of 20 still going after 40 generations");
     assert_eq!(surprise(&mut Broken), None);
+}
+
+// ---- the word-at-a-time engine, going back, cousins, the cabinet --------------
+
+#[test]
+fn a_step_agrees_with_counting_every_cell_under_any_rule() {
+    let mut rng = SimRng::new(77);
+    let mut rules: Vec<Rule> = PRESETS.iter().map(|p| p.rule()).collect();
+    rules.extend((0..30).map(|_| Rule::random(&mut rng).unwrap()));
+    rules.extend(["B0123478/S01234678", "B0/S8", "B/S", "B012345678/S012345678"].map(|r| Rule::parse(r).unwrap()));
+    for (i, rule) in rules.into_iter().enumerate() {
+        let (w, h) = [(3, 3), (32, 9), (33, 12), (84, 20)][i % 4];
+        let mut a = Automaton::with_size(w, h, rule);
+        a.seed(Start::Soup(40), &mut rng);
+        for g in 0..8 {
+            let mut want = Vec::new();
+            for y in 0..h {
+                want.extend((0..w).filter(|&x| rule.next(a.get(x, y), a.neighbours(x, y))).map(|x| (x, y)));
+            }
+            a.step();
+            assert_eq!(cells(&a), want, "{} on {w}x{h}, generation {g}", rule.notation());
+        }
+    }
+}
+
+#[test]
+fn going_back_works_under_any_rule() {
+    let mut a = Automaton::new(Rule::parse("B36/S125").unwrap());
+    a.seed(Start::Flake { size: 24, density: 40 }, &mut SimRng::new(4));
+    let start = cells(&a);
+    a.advance(12, |_, _| ());
+    while a.back() {}
+    assert_eq!((cells(&a), a.generation()), (start, 0));
+}
+
+#[test]
+fn a_cousin_differs_in_one_count() {
+    let mut rng = SimRng::new(5);
+    for _ in 0..200 {
+        let r = life().cousin(&mut rng).unwrap();
+        let d = (r.birth_mask() ^ life().birth_mask()).count_ones() + (r.survive_mask() ^ life().survive_mask()).count_ones();
+        assert_eq!(d, 1, "{}", r.notation());
+        assert!(!r.born(0) && !r.born(1));
+    }
+}
+
+#[test]
+fn the_cabinet_keeps_lets_go_fills_up_and_survives_rubbish() {
+    let mut c = Cabinet::default();
+    let r = |t: &str| Rule::parse(t).unwrap();
+    assert!(c.toggle(r("B3/S23")) && c.toggle(r("B2/S")));
+    assert_eq!(c.rules()[0], r("B2/S"), "newest first");
+    assert_eq!(Cabinet::parse(&c.text()), c);
+    assert!(c.toggle(r("B3/S23")) && !c.has(r("B3/S23")));
+    let c = Cabinet::parse("hello\nB3/S23\n\u{0}\u{1}B\nB3/S23\nB2/S");
+    assert_eq!(c.rules().len(), 2);
+    let mut rng = SimRng::new(1);
+    let mut c = Cabinet::default();
+    while c.rules().len() < SHELVES {
+        let r = Rule::random(&mut rng).unwrap();
+        if !c.has(r) {
+            assert!(c.toggle(r));
+        }
+    }
+    assert!(!c.toggle(r("B345678/S012345678")), "full");
 }

@@ -1,7 +1,7 @@
 //! Notices when a board has run its course: everything died, or the board is
 //! back in a state it was in up to [`Watch::MEMORY`] generations ago and will
 //! now repeat for ever. Each board is reduced to a 64-bit fingerprint that the
-//! engine updates from the changed cells, so watching costs almost nothing.
+//! engine updates from the changed words, so watching costs almost nothing.
 
 /// How a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +48,11 @@ impl Watch {
 
     pub fn outcome(&self) -> Option<Outcome> { self.outcome }
 
-    /// Cell `i` changed state (either way).
-    pub fn flip(&mut self, i: usize) { self.print ^= mix(i as u64 + 1); }
+    /// Word `i` of the board went from `old` to `new`.
+    pub fn change(&mut self, i: usize, old: u32, new: u32) {
+        let by = (new as u64).wrapping_sub(old as u64);
+        self.print = self.print.wrapping_add(by.wrapping_mul(mix(i as u64 + 1) | 1));
+    }
 
     /// The board or its rules were changed by hand: the past no longer counts.
     pub fn forget(&mut self) {
@@ -94,7 +97,7 @@ impl Watch {
     }
 }
 
-/// SplitMix64's finaliser: a well-spread value per cell index.
+/// SplitMix64's finaliser: a well-spread value per word index.
 fn mix(i: u64) -> u64 {
     let z = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

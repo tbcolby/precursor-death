@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use precursor_appkit_core::entropy::Entropy;
+use precursor_appkit_core::entropy::{below, Entropy};
 
 /// A Life-like rule: bit `n` of `birth` / `survive` says what happens with
 /// `n` live neighbours (0..=8).
@@ -81,6 +81,25 @@ impl Rule {
             return Err(ParseError::MissingSurvival);
         }
         Ok(Rule { birth: digits(b)?, survive: digits(sc.as_str())? })
+    }
+
+    /// Bit `n`: an empty cell with `n` live neighbours is born.
+    pub fn birth_mask(&self) -> u16 { self.birth }
+
+    /// Bit `n`: a live cell with `n` live neighbours stays alive.
+    pub fn survive_mask(&self) -> u16 { self.survive }
+
+    /// The rule next door: one of the counts 2 to 8 switched, in birth or in
+    /// survival. Never touches B0 or B1, which flood any board.
+    pub fn cousin<E: Entropy>(&self, rng: &mut E) -> Option<Rule> {
+        let k = below(rng, 15).ok()? as u8;
+        let mut r = *self;
+        if k < 7 {
+            r.toggle_birth(k + 2);
+        } else {
+            r.toggle_survive(k - 6);
+        }
+        Some(r)
     }
 
     pub fn born(&self, neighbours: u8) -> bool { neighbours <= 8 && self.birth >> neighbours & 1 == 1 }

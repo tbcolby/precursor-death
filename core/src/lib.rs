@@ -8,8 +8,18 @@
 
 use precursor_appkit_core::entropy::{below, Entropy};
 
+mod cabinet;
+mod grid;
+mod history;
+mod numerals;
+mod pulse;
 mod rule;
 mod watch;
+pub use cabinet::{Cabinet, SHELVES};
+pub use grid::{Grid, Runs};
+use history::History;
+pub use numerals::{number, star, DIGIT_H};
+pub use pulse::Pulse;
 pub use rule::{ParseError, Rule};
 pub use watch::{Outcome, Watch};
 
@@ -33,7 +43,7 @@ pub enum Start {
 /// A named rule with the start it behaves well from (audit: every rule used
 /// to start from the same 25 % soup, which kills Anneal and Diamoeba and
 /// floods Seeds and Replicator).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preset {
     pub name: &'static str,
     pub notation: &'static str,
@@ -122,39 +132,40 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
-/// The grid with two persistent buffers.
+/// A board that wraps around, its rule, how far it has come and the way back.
 pub struct Automaton {
-    w: usize,
-    h: usize,
-    cells: Vec<u8>,
-    next: Vec<u8>,
+    grid: Grid,
     rule: Rule,
     generation: u32,
+    /// The latest generation reached. Below it the run is being watched again.
+    furthest: u32,
     population: u32,
-    changed: Vec<u32>,
+    /// Cells that have been alive since this run began.
+    trail: Vec<u32>,
     watch: Watch,
+    history: History,
 }
 
 impl Automaton {
     pub fn new(rule: Rule) -> Self { Self::with_size(GRID_W, GRID_H, rule) }
 
+    /// A board of 3 to 128 cells across.
     pub fn with_size(w: usize, h: usize, rule: Rule) -> Self {
-        let (w, h) = (w.max(3), h.max(3));
+        let grid = Grid::new(w.clamp(3, 128), h.max(3));
         Self {
-            w,
-            h,
-            cells: vec![0; w * h],
-            next: vec![0; w * h],
+            trail: vec![0; grid.words().len()],
+            grid,
             rule,
             generation: 0,
+            furthest: 0,
             population: 0,
-            changed: Vec::new(),
             watch: Watch::default(),
+            history: History::default(),
         }
     }
 
-    pub fn width(&self) -> usize { self.w }
-    pub fn height(&self) -> usize { self.h }
+    pub fn width(&self) -> usize { self.grid.width() }
+    pub fn height(&self) -> usize { self.grid.height() }
     pub fn generation(&self) -> u32 { self.generation }
     pub fn population(&self) -> u32 { self.population }
     pub fn rule(&self) -> Rule { self.rule }
@@ -162,131 +173,149 @@ impl Automaton {
     /// Change the rule without touching the cells.
     pub fn set_rule(&mut self, rule: Rule) {
         self.rule = rule;
+        self.forget();
+    }
+
+    /// What was known about this run no longer holds.
+    fn forget(&mut self) {
         self.watch.forget();
+        self.history.clear();
+        self.furthest = self.generation;
     }
 
     /// How this run ended, once it has died out or started to repeat.
-    pub fn outcome(&self) -> Option<Outcome> { self.watch.outcome() }
+    pub fn outcome(&self) -> Option<Outcome> { self.watch.outcome().filter(|_| self.generation == self.furthest) }
 
-    pub fn get(&self, x: usize, y: usize) -> bool { x < self.w && y < self.h && self.cells[y * self.w + x] == 1 }
+    /// Generations [`back`](Automaton::back) can go.
+    pub fn can_go_back(&self) -> usize { self.history.steps() }
+
+    /// Cells whose state changed in the last step, as `(x, y, now_alive)`.
+    pub fn changed(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+        (0..self.height()).flat_map(move |y| {
+            [true, false].into_iter().flat_map(move |alive| {
+                self.changed_runs(y, alive).flat_map(move |(x, n)| (x..x + n).map(move |x| (x, y, alive)))
+            })
+        })
+    }
+
+    /// Cells of row `y` that were just born (`alive`) or just died, as `(x, length)` runs.
+    pub fn changed_runs(&self, y: usize, alive: bool) -> Runs { self.grid.changed_runs(y, alive) }
+
+    /// Alive cells in row `y` as `(start_x, len)` runs.
+    pub fn row_runs(&self, y: usize) -> Runs { self.grid.live_runs(y) }
+
+    /// Has this cell been alive since the run began?
+    pub fn was_here(&self, x: usize, y: usize) -> bool {
+        let stride = self.trail.len() / self.height();
+        self.trail[y * stride + x / 32] >> (x % 32) & 1 == 1
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> bool { self.grid.get(x, y) }
 
     pub fn set(&mut self, x: usize, y: usize, alive: bool) {
-        if x < self.w && y < self.h {
-            let i = y * self.w + x;
-            match (self.cells[i] == 1, alive) {
-                (false, true) => self.population += 1,
-                (true, false) => self.population -= 1,
-                _ => return,
-            }
-            self.cells[i] = alive as u8;
-            self.watch.flip(i);
-            self.watch.forget();
+        if x < self.width() && y < self.height() && self.get(x, y) != alive {
+            let (i, old, new) = self.grid.flip(x, y);
+            self.watch.change(i, old, new);
+            self.population = if alive { self.population + 1 } else { self.population - 1 };
+            self.trail[i] |= new;
+            self.forget();
         }
     }
 
     pub fn toggle(&mut self, x: usize, y: usize) { self.set(x, y, !self.get(x, y)); }
 
     pub fn clear(&mut self) {
-        self.cells.fill(0);
+        self.grid.clear();
+        self.trail.fill(0);
         self.generation = 0;
+        self.furthest = 0;
         self.population = 0;
-        self.changed.clear();
+        self.history.clear();
         self.watch.clear();
     }
 
-    /// A copy of the cells, for [`restore`](Automaton::restore).
-    pub fn snapshot(&self) -> Vec<u8> { self.cells.clone() }
+    /// A copy of the cells, for [`restore`](Automaton::restore) on a board of this size.
+    pub fn snapshot(&self) -> Vec<u32> { self.grid.words().to_vec() }
 
     /// Put a [`snapshot`](Automaton::snapshot) back as generation 0.
-    pub fn restore(&mut self, cells: &[u8]) {
+    pub fn restore(&mut self, cells: &[u32]) {
         self.clear();
-        for (i, &c) in cells.iter().enumerate().take(self.w * self.h) {
-            if c == 1 {
-                self.set(i % self.w, i / self.w, true);
-            }
-        }
-    }
-
-    /// Cells that changed in the last step: `(x, y, now_alive)`.
-    pub fn changed(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
-        self.changed.iter().map(|&i| {
-            let i = i as usize;
-            (i % self.w, i / self.w, self.cells[i] == 1)
-        })
-    }
-
-    /// Live runs in row `y` as `(start_x, len)`.
-    pub fn row_runs(&self, y: usize) -> Vec<(usize, usize)> {
-        let row = &self.cells[y * self.w..(y + 1) * self.w];
-        let (mut runs, mut x) = (Vec::new(), 0);
-        while x < self.w {
-            if row[x] == 1 {
-                let start = x;
-                while x < self.w && row[x] == 1 {
-                    x += 1;
+        let stride = self.trail.len() / self.height();
+        for y in 0..self.height() {
+            for x in 0..self.width() {
+                if cells.get(y * stride + x / 32).is_some_and(|w| w >> (x % 32) & 1 == 1) {
+                    self.set(x, y, true);
                 }
-                runs.push((start, x - start));
-            } else {
-                x += 1;
             }
         }
-        runs
     }
 
-    /// Live neighbours with wrap-around (no `%` or division).
+    /// Live neighbours, opposite edges touching.
     pub fn neighbours(&self, x: usize, y: usize) -> u8 {
-        let xs = [if x == 0 { self.w - 1 } else { x - 1 }, x, if x + 1 == self.w { 0 } else { x + 1 }];
-        let ys = [if y == 0 { self.h - 1 } else { y - 1 }, y, if y + 1 == self.h { 0 } else { y + 1 }];
-        let mut n = 0;
-        for (yi, &yy) in ys.iter().enumerate() {
-            for (xi, &xx) in xs.iter().enumerate() {
-                if (xi, yi) != (1, 1) {
-                    n += self.cells[yy * self.w + xx];
-                }
-            }
-        }
-        n
+        let (w, h) = (self.width(), self.height());
+        let around = (0..3).flat_map(|dy| (0..3).map(move |dx| (dx, dy))).filter(|&d| d != (1, 1));
+        around.filter(|(dx, dy)| self.get((x + w + dx - 1) % w, (y + h + dy - 1) % h)).count() as u8
     }
 
-    /// One frame for the screen: a generation, or two for a rule that would
-    /// flash. With B0 every empty cell is born at once, so the whole screen
-    /// would strobe between dark and light; every second generation is calm.
-    pub fn advance(&mut self) {
-        if !self.rule.flashes() {
-            return self.step();
-        }
-        let before = self.cells.clone();
-        self.step();
-        self.step();
-        self.changed.clear();
-        for (i, (a, b)) in before.iter().zip(&self.cells).enumerate() {
-            if a != b {
-                self.changed.push(i as u32);
-            }
-        }
-    }
-
+    /// Advance one generation.
     pub fn step(&mut self) {
-        self.changed.clear();
-        self.watch.before_step();
-        let mut pop = 0;
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let i = y * self.w + x;
-                let alive = self.cells[i] == 1;
-                let lives = self.rule.next(alive, self.neighbours(x, y));
-                self.next[i] = lives as u8;
-                pop += lives as u32;
-                if lives != alive {
-                    self.changed.push(i as u32);
-                    self.watch.flip(i);
-                }
+        let new = self.generation == self.furthest;
+        if new {
+            self.watch.before_step();
+        }
+        self.grid.step(self.rule.birth_mask(), self.rule.survive_mask(), true);
+        self.history.push(self.grid.diff());
+        self.generation += 1;
+        self.account();
+        if new {
+            self.furthest = self.generation;
+            self.watch.after_step(self.generation, self.population);
+        }
+    }
+
+    /// Bring the population and the fingerprint up to date with the grid's change.
+    fn account(&mut self) {
+        for (i, d) in self.grid.diff() {
+            let now = self.grid.words()[i];
+            self.population = self.population + (now & d).count_ones() - (!now & d).count_ones();
+            self.watch.change(i, now ^ d, now);
+            self.trail[i] |= now;
+        }
+    }
+
+    /// Generations that go together. With B0 every empty cell is born at once, so
+    /// the whole screen would strobe between dark and light; every second
+    /// generation is calm.
+    pub fn stride(&self) -> u32 { if self.rule.flashes() { 2 } else { 1 } }
+
+    /// Up to `n` generations at once, a whole number of [`stride`](Automaton::stride)s, less if the run ends on the way.
+    /// [`changed_runs`](Automaton::changed_runs) then covers all of them. `note` gets
+    /// every generation's number and population.
+    pub fn advance(&mut self, n: u32, mut note: impl FnMut(u32, u32)) {
+        let n = n.next_multiple_of(self.stride());
+        if n == 1 {
+            self.step();
+            return note(self.generation, self.population);
+        }
+        let before = self.snapshot();
+        for k in 1..=n {
+            let known = self.outcome().is_some();
+            self.step();
+            note(self.generation, self.population);
+            if !known && self.outcome().is_some() && k % self.stride() == 0 {
+                break;
             }
         }
-        core::mem::swap(&mut self.cells, &mut self.next);
-        self.population = pop;
-        self.generation += 1;
-        self.watch.after_step(self.generation, pop);
+        self.grid.diff_from(&before);
+    }
+
+    /// One generation back. False if the way back is no longer known.
+    pub fn back(&mut self) -> bool {
+        let Some(change) = self.history.pop() else { return false };
+        self.grid.apply(change.into_iter());
+        self.generation -= 1;
+        self.account();
+        true
     }
 
     /// Clear and fill according to `start`. A failing entropy source leaves
@@ -295,10 +324,10 @@ impl Automaton {
         self.clear();
         let (x0, y0, x1, y1, density) = match start {
             Start::Flake { size, density } => return self.seed_flake(size, density, rng),
-            Start::Soup(d) => (0, 0, self.w, self.h, d),
+            Start::Soup(d) => (0, 0, self.width(), self.height(), d),
             Start::Blob { size, density } => {
-                let (sw, sh) = (size.min(self.w), size.min(self.h));
-                let (x0, y0) = ((self.w - sw) / 2, (self.h - sh) / 2);
+                let (sw, sh) = (size.min(self.width()), size.min(self.height()));
+                let (x0, y0) = ((self.width() - sw) / 2, (self.height() - sh) / 2);
                 (x0, y0, x0 + sw, y0 + sh, density)
             }
         };
@@ -314,8 +343,8 @@ impl Automaton {
 
 impl Automaton {
     fn seed_flake<E: Entropy>(&mut self, size: usize, density: u32, rng: &mut E) {
-        let half = (size / 2).min(self.w / 2).min(self.h / 2);
-        let (cx, cy) = (self.w / 2, self.h / 2);
+        let half = (size / 2).min(self.width() / 2).min(self.height() / 2);
+        let (cx, cy) = (self.width() / 2, self.height() / 2);
         for a in 0..half {
             for b in a..half {
                 if !below(rng, 100).map(|v| v < density).unwrap_or(false) {
@@ -347,7 +376,7 @@ pub fn surprise<E: Entropy>(rng: &mut E) -> Option<Rule> {
             a.step();
         }
         let area = (SIDE * SIDE) as u32;
-        let (alive, moved) = (a.population(), a.changed.len() as u32);
+        let (alive, moved) = (a.population(), a.changed().count() as u32);
         if a.outcome().is_none() && (area / 25..area / 2).contains(&alive) && (area / 60..area / 4).contains(&moved) {
             break;
         }
