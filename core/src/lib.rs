@@ -9,7 +9,9 @@
 use precursor_appkit_core::entropy::{below, Entropy};
 
 mod rule;
+mod watch;
 pub use rule::{ParseError, Rule};
+pub use watch::{Outcome, Watch};
 
 /// Default grid: 4x4-pixel cells, 336 x 416 px.
 pub const GRID_W: usize = 84;
@@ -23,6 +25,9 @@ pub enum Start {
     /// Random fill at `density` percent inside a centred `size` x `size` square
     /// (rules that explode from anything bigger).
     Blob { size: usize, density: u32 },
+    /// A centred random square mirrored left-right, top-bottom and across the
+    /// diagonals. Rules treat all directions alike, so it stays symmetrical.
+    Flake { size: usize, density: u32 },
 }
 
 /// A named rule with the start it behaves well from (audit: every rule used
@@ -33,6 +38,8 @@ pub struct Preset {
     pub name: &'static str,
     pub notation: &'static str,
     pub start: Start,
+    /// What to watch for, one short line.
+    pub about: &'static str,
 }
 
 impl Preset {
@@ -41,18 +48,78 @@ impl Preset {
 }
 
 pub const PRESETS: &[Preset] = &[
-    Preset { name: "Life", notation: "B3/S23", start: Start::Soup(25) },
-    Preset { name: "HighLife", notation: "B36/S23", start: Start::Soup(25) },
-    Preset { name: "Day & Night", notation: "B3678/S34678", start: Start::Soup(50) },
-    Preset { name: "Seeds", notation: "B2/S", start: Start::Blob { size: 8, density: 50 } },
-    Preset { name: "Diamoeba", notation: "B35678/S5678", start: Start::Soup(50) },
-    Preset { name: "Morley", notation: "B368/S245", start: Start::Soup(25) },
-    Preset { name: "Anneal", notation: "B4678/S35678", start: Start::Soup(50) },
-    Preset { name: "2x2", notation: "B36/S125", start: Start::Soup(25) },
-    Preset { name: "Maze", notation: "B3/S12345", start: Start::Blob { size: 16, density: 30 } },
-    Preset { name: "Coagulations", notation: "B378/S235678", start: Start::Soup(30) },
-    Preset { name: "Replicator", notation: "B1357/S1357", start: Start::Blob { size: 4, density: 75 } },
-    Preset { name: "Stains", notation: "B3678/S235678", start: Start::Blob { size: 12, density: 40 } },
+    Preset {
+        name: "Life",
+        notation: "B3/S23",
+        start: Start::Soup(25),
+        about: "Conway's classic",
+    },
+    Preset {
+        name: "HighLife",
+        notation: "B36/S23",
+        start: Start::Soup(25),
+        about: "Life with a pattern that copies itself",
+    },
+    Preset {
+        name: "Day & Night",
+        notation: "B3678/S34678",
+        start: Start::Soup(50),
+        about: "dark and light play by the same rules",
+    },
+    Preset {
+        name: "Seeds",
+        notation: "B2/S",
+        start: Start::Blob { size: 8, density: 50 },
+        about: "every cell dies at once, yet it spreads",
+    },
+    Preset {
+        name: "Diamoeba",
+        notation: "B35678/S5678",
+        start: Start::Soup(50),
+        about: "great blobs that wander and split",
+    },
+    Preset {
+        name: "Morley",
+        notation: "B368/S245",
+        start: Start::Soup(25),
+        about: "busy, with fast little ships",
+    },
+    Preset {
+        name: "Anneal",
+        notation: "B4678/S35678",
+        start: Start::Soup(50),
+        about: "speckle melts into smooth islands",
+    },
+    Preset {
+        name: "2x2",
+        notation: "B36/S125",
+        start: Start::Soup(25),
+        about: "blocks that build blocks",
+    },
+    Preset {
+        name: "Maze",
+        notation: "B3/S12345",
+        start: Start::Blob { size: 16, density: 30 },
+        about: "grows a maze",
+    },
+    Preset {
+        name: "Coagulations",
+        notation: "B378/S235678",
+        start: Start::Soup(30),
+        about: "clots until little is left empty",
+    },
+    Preset {
+        name: "Replicator",
+        notation: "B1357/S1357",
+        start: Start::Blob { size: 4, density: 75 },
+        about: "makes copies of whatever it is given",
+    },
+    Preset {
+        name: "Stains",
+        notation: "B3678/S235678",
+        start: Start::Blob { size: 12, density: 40 },
+        about: "spreads like ink, then sets",
+    },
 ];
 
 /// The grid with two persistent buffers.
@@ -65,6 +132,7 @@ pub struct Automaton {
     generation: u32,
     population: u32,
     changed: Vec<u32>,
+    watch: Watch,
 }
 
 impl Automaton {
@@ -72,7 +140,17 @@ impl Automaton {
 
     pub fn with_size(w: usize, h: usize, rule: Rule) -> Self {
         let (w, h) = (w.max(3), h.max(3));
-        Self { w, h, cells: vec![0; w * h], next: vec![0; w * h], rule, generation: 0, population: 0, changed: Vec::new() }
+        Self {
+            w,
+            h,
+            cells: vec![0; w * h],
+            next: vec![0; w * h],
+            rule,
+            generation: 0,
+            population: 0,
+            changed: Vec::new(),
+            watch: Watch::default(),
+        }
     }
 
     pub fn width(&self) -> usize { self.w }
@@ -82,7 +160,13 @@ impl Automaton {
     pub fn rule(&self) -> Rule { self.rule }
 
     /// Change the rule without touching the cells.
-    pub fn set_rule(&mut self, rule: Rule) { self.rule = rule; }
+    pub fn set_rule(&mut self, rule: Rule) {
+        self.rule = rule;
+        self.watch.forget();
+    }
+
+    /// How this run ended, once it has died out or started to repeat.
+    pub fn outcome(&self) -> Option<Outcome> { self.watch.outcome() }
 
     pub fn get(&self, x: usize, y: usize) -> bool { x < self.w && y < self.h && self.cells[y * self.w + x] == 1 }
 
@@ -92,9 +176,11 @@ impl Automaton {
             match (self.cells[i] == 1, alive) {
                 (false, true) => self.population += 1,
                 (true, false) => self.population -= 1,
-                _ => {}
+                _ => return,
             }
             self.cells[i] = alive as u8;
+            self.watch.flip(i);
+            self.watch.forget();
         }
     }
 
@@ -105,6 +191,20 @@ impl Automaton {
         self.generation = 0;
         self.population = 0;
         self.changed.clear();
+        self.watch.clear();
+    }
+
+    /// A copy of the cells, for [`restore`](Automaton::restore).
+    pub fn snapshot(&self) -> Vec<u8> { self.cells.clone() }
+
+    /// Put a [`snapshot`](Automaton::snapshot) back as generation 0.
+    pub fn restore(&mut self, cells: &[u8]) {
+        self.clear();
+        for (i, &c) in cells.iter().enumerate().take(self.w * self.h) {
+            if c == 1 {
+                self.set(i % self.w, i / self.w, true);
+            }
+        }
     }
 
     /// Cells that changed in the last step: `(x, y, now_alive)`.
@@ -148,8 +248,27 @@ impl Automaton {
         n
     }
 
+    /// One frame for the screen: a generation, or two for a rule that would
+    /// flash. With B0 every empty cell is born at once, so the whole screen
+    /// would strobe between dark and light; every second generation is calm.
+    pub fn advance(&mut self) {
+        if !self.rule.flashes() {
+            return self.step();
+        }
+        let before = self.cells.clone();
+        self.step();
+        self.step();
+        self.changed.clear();
+        for (i, (a, b)) in before.iter().zip(&self.cells).enumerate() {
+            if a != b {
+                self.changed.push(i as u32);
+            }
+        }
+    }
+
     pub fn step(&mut self) {
         self.changed.clear();
+        self.watch.before_step();
         let mut pop = 0;
         for y in 0..self.h {
             for x in 0..self.w {
@@ -160,12 +279,14 @@ impl Automaton {
                 pop += lives as u32;
                 if lives != alive {
                     self.changed.push(i as u32);
+                    self.watch.flip(i);
                 }
             }
         }
         core::mem::swap(&mut self.cells, &mut self.next);
         self.population = pop;
         self.generation += 1;
+        self.watch.after_step(self.generation, pop);
     }
 
     /// Clear and fill according to `start`. A failing entropy source leaves
@@ -173,6 +294,7 @@ impl Automaton {
     pub fn seed<E: Entropy>(&mut self, start: Start, rng: &mut E) {
         self.clear();
         let (x0, y0, x1, y1, density) = match start {
+            Start::Flake { size, density } => return self.seed_flake(size, density, rng),
             Start::Soup(d) => (0, 0, self.w, self.h, d),
             Start::Blob { size, density } => {
                 let (sw, sh) = (size.min(self.w), size.min(self.h));
@@ -188,6 +310,50 @@ impl Automaton {
             }
         }
     }
+}
+
+impl Automaton {
+    fn seed_flake<E: Entropy>(&mut self, size: usize, density: u32, rng: &mut E) {
+        let half = (size / 2).min(self.w / 2).min(self.h / 2);
+        let (cx, cy) = (self.w / 2, self.h / 2);
+        for a in 0..half {
+            for b in a..half {
+                if !below(rng, 100).map(|v| v < density).unwrap_or(false) {
+                    continue;
+                }
+                for (dx, dy) in [(a, b), (b, a)] {
+                    for x in [cx + dx, cx - 1 - dx] {
+                        for y in [cy + dy, cy - 1 - dy] {
+                            self.set(x, y, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A random rule that does something worth watching: tried on a small board
+/// first, and passed over if it dies, freezes, floods or only makes noise.
+/// Gives up and returns the last one after `TRIES` rules.
+pub fn surprise<E: Entropy>(rng: &mut E) -> Option<Rule> {
+    const TRIES: usize = 24;
+    const SIDE: usize = 32;
+    let mut rule = Rule::random(rng)?;
+    for _ in 0..TRIES {
+        let mut a = Automaton::with_size(SIDE, SIDE, rule);
+        a.seed(Start::Flake { size: 12, density: 40 }, rng);
+        for _ in 0..24 {
+            a.step();
+        }
+        let area = (SIDE * SIDE) as u32;
+        let (alive, moved) = (a.population(), a.changed.len() as u32);
+        if a.outcome().is_none() && (area / 25..area / 2).contains(&alive) && (area / 60..area / 4).contains(&moved) {
+            break;
+        }
+        rule = Rule::random(rng)?;
+    }
+    Some(rule)
 }
 
 #[cfg(test)]

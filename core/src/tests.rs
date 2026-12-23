@@ -264,3 +264,100 @@ fn row_runs_and_set_rule() {
     a.set_rule(Rule::parse("B2/S").unwrap());
     assert_eq!(a.rule().notation(), "B2/S");
 }
+
+// ---- outcomes, flashing rules, random rules, drawings -----------------------
+
+#[test]
+fn a_run_that_dies_or_repeats_is_noticed() {
+    // Two neighbours under Seeds: one generation later there are others, but a lone cell dies.
+    let mut a = from(9, 9, Rule::parse("B2/S").unwrap(), &[(4, 4)]);
+    a.step();
+    assert_eq!(a.outcome(), Some(Outcome::Died { at: 1 }));
+    let mut a = from(9, 9, life(), &[(3, 4), (4, 4), (5, 4)]);
+    a.step();
+    a.step();
+    assert_eq!(a.outcome(), Some(Outcome::Settled { at: 0, period: 2 }));
+    a.set_rule(Rule::parse("B36/S23").unwrap());
+    assert_eq!(a.outcome(), None, "a new rule starts a new story");
+}
+
+// Regression: with B0 the whole screen strobed between full and empty.
+#[test]
+fn flashing_rules_advance_two_generations_and_report_the_net_change() {
+    let rule = Rule::parse("B03/S23").unwrap();
+    assert!(rule.flashes());
+    assert!(!Rule::parse("B0/S8").unwrap().flashes(), "fills once and stays full");
+    let mut a = from(12, 12, rule, &[(3, 3), (4, 3), (5, 3)]);
+    for _ in 0..6 {
+        let before = a.snapshot();
+        a.advance();
+        assert!(a.population() < 12 * 12 / 2, "never shows the full half of the cycle");
+        let mut patched = before;
+        for (x, y, alive) in a.changed().collect::<Vec<_>>() {
+            patched[y * 12 + x] = alive as u8;
+        }
+        assert_eq!(patched, a.snapshot());
+    }
+    assert_eq!(a.generation(), 12);
+    let mut b = from(12, 12, life(), &[(3, 3), (4, 3), (5, 3)]);
+    b.advance();
+    assert_eq!(b.generation(), 1, "other rules go one at a time");
+}
+
+#[test]
+fn random_rules_never_flash_and_can_always_grow() {
+    let mut rng = SimRng::new(7);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..500 {
+        let r = Rule::random(&mut rng).unwrap();
+        assert!(!r.born(0) && !r.born(1) && (r.born(2) || r.born(3)), "{}", r.notation());
+        assert_eq!(Rule::parse(&r.notation()), Ok(r));
+        seen.insert(r.notation());
+    }
+    assert!(seen.len() > 200, "only {} different rules", seen.len());
+    assert_eq!(Rule::random(&mut Broken), None);
+}
+
+// Regression: R after drawing replaced the drawing with a random soup.
+#[test]
+fn a_drawing_comes_back_from_its_snapshot() {
+    let mut a = from(12, 12, life(), &[(1, 0), (2, 1), (0, 2), (1, 2), (2, 2)]);
+    let (drawn, before) = (a.snapshot(), cells(&a));
+    for _ in 0..7 {
+        a.step();
+    }
+    a.restore(&drawn);
+    assert_eq!((cells(&a), a.generation(), a.population()), (before, 0, 5));
+}
+
+#[test]
+fn flake_start_stays_symmetric_under_any_rule() {
+    let mut rng = SimRng::new(3);
+    for _ in 0..5 {
+        let mut a = Automaton::new(surprise(&mut rng).unwrap());
+        a.seed(Start::Flake { size: 24, density: 40 }, &mut rng);
+        assert!(a.population() > 60);
+        for _ in 0..20 {
+            a.step();
+            for (x, y) in cells(&a) {
+                assert!(a.get(GRID_W - 1 - x, y) && a.get(x, GRID_H - 1 - y));
+            }
+        }
+    }
+}
+
+#[test]
+fn surprise_mostly_finds_rules_that_live() {
+    let mut rng = SimRng::new(11);
+    let mut lively = 0;
+    for _ in 0..20 {
+        let mut a = Automaton::new(surprise(&mut rng).unwrap());
+        a.seed(Start::Flake { size: 24, density: 40 }, &mut rng);
+        for _ in 0..40 {
+            a.step();
+        }
+        lively += (a.population() > 0 && a.outcome().is_none()) as u32;
+    }
+    assert!(lively >= 16, "only {lively} of 20 still going after 40 generations");
+    assert_eq!(surprise(&mut Broken), None);
+}

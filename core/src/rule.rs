@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use precursor_appkit_core::entropy::Entropy;
+
 /// A Life-like rule: bit `n` of `birth` / `survive` says what happens with
 /// `n` live neighbours (0..=8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,18 @@ impl Rule {
         } else {
             self.born(neighbours)
         }
+    }
+
+    /// An empty board turns full and back again: the whole screen would strobe.
+    pub fn flashes(&self) -> bool { self.born(0) && !self.survives(8) }
+
+    /// A random rule worth a look. Never B0 (flashes) or B1 (floods at once);
+    /// always B2 or B3, without which nothing small can grow.
+    pub fn random<E: Entropy>(rng: &mut E) -> Option<Rule> {
+        let bits = rng.try_u32().ok()?;
+        let mut birth = (bits & (bits >> 9)) as u16 & 0x1F0;
+        birth |= if bits & (1 << 30) != 0 { 1 << 2 } else { 1 << 3 };
+        Some(Rule { birth, survive: ((bits >> 18) & 0x1FE) as u16 })
     }
 
     pub fn toggle_birth(&mut self, n: u8) {
